@@ -51,15 +51,10 @@ func init() {
 		for _, v := range endpoints.registered {
 			var epjson struct {
 				Name string `json:"name"`
-				URL  string `json:"url"`
-				EndpointConfig
-
 				Metrics EndpointMetrics
 			}
 
 			epjson.Name = v.Name()
-			epjson.URL = v.URL()
-			epjson.EndpointConfig = v.EndpointConfig
 
 			v.ReadMetrics(&epjson.Metrics)
 

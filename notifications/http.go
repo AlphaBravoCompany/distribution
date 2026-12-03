@@ -2,7 +2,9 @@ package notifications
 
 import (
 	"bytes"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -87,7 +89,12 @@ func (hs *httpSink) Write(event events.Event) error {
 			listener.err(err, event)
 		}
 
-		return fmt.Errorf("%v: error posting: %v", hs, err)
+		// HTTP client errors may include the full URL, including credentials.
+		var unknownCA x509.UnknownAuthorityError
+		if errors.As(err, &unknownCA) {
+			return fmt.Errorf("%v: error posting notification: x509 certificate verification failed", hs)
+		}
+		return fmt.Errorf("%v: error posting notification (%T)", hs, err)
 	}
 	defer resp.Body.Close()
 
@@ -126,7 +133,7 @@ func (hs *httpSink) Close() error {
 }
 
 func (hs *httpSink) String() string {
-	return fmt.Sprintf("httpSink{%s}", hs.url)
+	return "httpSink"
 }
 
 type headerRoundTripper struct {

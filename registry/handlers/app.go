@@ -506,7 +506,7 @@ func (app *App) configureEvents(configuration *configuration.Configuration) {
 			continue
 		}
 
-		dcontext.GetLogger(app).Infof("configuring endpoint %v (%v), timeout=%s, headers=%v", endpoint.Name, endpoint.URL, endpoint.Timeout, endpoint.Headers)
+		dcontext.GetLogger(app).Infof("configuring endpoint %v, timeout=%s", endpoint.Name, endpoint.Timeout)
 		endpoint := notifications.NewEndpoint(endpoint.Name, endpoint.URL, notifications.EndpointConfig{
 			Timeout:           endpoint.Timeout,
 			Threshold:         endpoint.Threshold,
@@ -633,7 +633,6 @@ func (app *App) configureRedis(cfg *configuration.Configuration) {
 	registry.(*expvar.Map).Set("redis", expvar.Func(func() any {
 		stats := app.redis.PoolStats()
 		return map[string]any{
-			"Config": cfg,
 			"Active": stats.TotalConns - stats.IdleConns,
 		}
 	}))
