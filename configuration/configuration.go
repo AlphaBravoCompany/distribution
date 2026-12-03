@@ -861,6 +861,22 @@ func Parse(rd io.Reader) (*Configuration, error) {
 		return nil, err
 	}
 
+	// Harbor 2.15's upstream Helm chart emits the older Redis settings.
+	// Refuse modes that cannot be translated safely instead of silently
+	// falling back to plaintext or the wrong Redis topology.
+	if config.Redis.EnableTLS {
+		return nil, errors.New("Harbor legacy redis.enableTLS is not supported by this registry image")
+	}
+	if config.Redis.SentinelMasterSet != "" {
+		return nil, errors.New("Harbor legacy Redis Sentinel configuration is not supported by this registry image")
+	}
+	if config.Redis.Addr != "" && len(config.Redis.Options.Addrs) == 0 {
+		if strings.Contains(config.Redis.Addr, ",") {
+			return nil, errors.New("Harbor legacy multi-address Redis configuration is not supported by this registry image")
+		}
+		config.Redis.Options.Addrs = []string{config.Redis.Addr}
+	}
+
 	return config, nil
 }
 
@@ -983,6 +999,11 @@ type RedisTLSOptions struct {
 // Redis represents the configuration for connecting to a Redis server. It includes
 // both the basic connection options and optional TLS settings to secure the connection.
 type Redis struct {
+	// Legacy Harbor chart settings. The controller still reads its original config.
+	Addr              string `yaml:"addr,omitempty"`
+	SentinelMasterSet string `yaml:"sentinelMasterSet,omitempty"`
+	EnableTLS         bool   `yaml:"enableTLS,omitempty"`
+
 	// Options provides the configuration for connecting to Redis, including
 	// options for both clustered and standalone Redis setups. It is provided inline
 	// from the `redis.UniversalOptions` struct.
