@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -263,10 +264,13 @@ func (buh *blobUploadHandler) PutBlobUploadComplete(w http.ResponseWriter, r *ht
 
 		}
 
-		// Clean up the backend blob data if there was an error.
-		if err := buh.Upload.Cancel(buh); err != nil {
-			// If the cleanup fails, all we can do is observe and report.
-			dcontext.GetLogger(buh).Errorf("error canceling upload after error: %v", err)
+		// R2 checkpoint failures preserve retryable state; retain the existing
+		// cleanup behavior for errors from other storage drivers.
+		var retryable interface{ RetryableUpload() bool }
+		if !errors.As(err, &retryable) || !retryable.RetryableUpload() {
+			if cancelErr := buh.Upload.Cancel(buh); cancelErr != nil {
+				dcontext.GetLogger(buh).Errorf("error canceling upload after error: %v", cancelErr)
+			}
 		}
 
 		return
@@ -348,9 +352,11 @@ func (buh *blobUploadHandler) ResumeBlobUpload(ctx *Context, r *http.Request) ht
 // left to the caller.
 func (buh *blobUploadHandler) blobUploadResponse(w http.ResponseWriter, r *http.Request) error {
 	// TODO(stevvooe): Need a better way to manage the upload state automatically.
+	if err := buh.Upload.Close(); err != nil {
+		return err
+	}
 	buh.State.Name = buh.Repository.Named().Name()
 	buh.State.UUID = buh.Upload.ID()
-	buh.Upload.Close()
 	buh.State.Offset = buh.Upload.Size()
 	buh.State.StartedAt = buh.Upload.StartedAt()
 

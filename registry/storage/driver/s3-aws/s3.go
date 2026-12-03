@@ -651,6 +651,10 @@ func (d *driver) Writer(ctx context.Context, path string, appendMode bool) (stor
 		return d.newWriter(ctx, key, *resp.UploadId, nil), nil
 	}
 
+	if isR2UploadKey(key) {
+		return d.resumeR2Upload(ctx, key)
+	}
+
 	listMultipartUploadsInput := &s3.ListMultipartUploadsInput{
 		Bucket: aws.String(d.Bucket),
 		Prefix: aws.String(key),
@@ -1322,16 +1326,21 @@ func (d *driver) getStorageClass() *string {
 // multipart upload to be cleanly resumed in future. This is violated if
 // [writer.Close] is called before at least one chunk is written.
 type writer struct {
-	ctx       context.Context
-	driver    *driver
-	key       string
-	uploadID  string
-	parts     []*s3.Part
-	size      int64
-	buf       *bytes.Buffer
-	closed    bool
-	committed bool
-	cancelled bool
+	ctx         context.Context
+	driver      *driver
+	key         string
+	uploadID    string
+	parts       []*s3.Part
+	size        int64
+	buf         *bytes.Buffer
+	closed      bool
+	committed   bool
+	cancelled   bool
+	r2Mode      bool
+	r2Dirty     bool
+	r2Completed bool
+	r2TailSize  int
+	r2Failed    error
 }
 
 func (d *driver) newWriter(ctx context.Context, key, uploadID string, parts []*s3.Part) storagedriver.FileWriter {
@@ -1347,6 +1356,8 @@ func (d *driver) newWriter(ctx context.Context, key, uploadID string, parts []*s
 		parts:    parts,
 		size:     size,
 		buf:      d.pool.Get().(*bytes.Buffer),
+		r2Mode:   isR2UploadKey(key),
+		r2Dirty:  isR2UploadKey(key),
 	}
 }
 
@@ -1361,9 +1372,21 @@ func (w *writer) Write(p []byte) (int, error) {
 		return 0, err
 	}
 
+	if w.r2Mode {
+		if w.r2Completed {
+			return 0, fmt.Errorf("R2 upload is already committed; it cannot be appended")
+		}
+		if w.r2Failed != nil {
+			return 0, w.r2Failed
+		}
+		if len(p) > 0 {
+			w.r2Dirty = true
+		}
+	}
+
 	// If the last written part is smaller than minChunkSize, we need to make a
 	// new multipart upload :sadface:
-	if len(w.parts) > 0 && int(*w.parts[len(w.parts)-1].Size) < minChunkSize {
+	if !w.r2Mode && len(w.parts) > 0 && int(*w.parts[len(w.parts)-1].Size) < minChunkSize {
 		completedUploadedParts := make(completedParts, len(w.parts))
 		for i, part := range w.parts {
 			completedUploadedParts[i] = &s3.CompletedPart{
@@ -1454,7 +1477,7 @@ func (w *writer) Write(p []byte) (int, error) {
 }
 
 func (w *writer) Size() int64 {
-	return w.size
+	return w.size + int64(w.r2TailSize)
 }
 
 // Close flushes any remaining data in the buffer and releases the buffer back
@@ -1468,6 +1491,20 @@ func (w *writer) Close() error {
 
 	defer w.releaseBuffer()
 
+	if w.r2Mode {
+		if w.r2Failed != nil {
+			return w.r2Failed
+		}
+		if w.r2Completed || w.committed || w.cancelled || !w.r2Dirty {
+			return nil
+		}
+		if err := w.saveR2Checkpoint(); err != nil {
+			w.r2Failed = err
+			return err
+		}
+		w.r2TailSize = w.buf.Len()
+		return nil
+	}
 	return w.flush()
 }
 
@@ -1490,6 +1527,9 @@ func (w *writer) Cancel(ctx context.Context) error {
 	}
 
 	w.cancelled = true
+	if w.r2Mode && w.r2Completed {
+		return nil
+	}
 	_, err := w.driver.S3.AbortMultipartUploadWithContext(ctx, &s3.AbortMultipartUploadInput{
 		Bucket:   aws.String(w.driver.Bucket),
 		Key:      aws.String(w.key),
@@ -1505,6 +1545,9 @@ func (w *writer) Commit(ctx context.Context) error {
 		return err
 	}
 
+	if w.r2Mode {
+		return w.commitR2(ctx)
+	}
 	if err := w.flush(); err != nil {
 		return err
 	}
@@ -1574,9 +1617,8 @@ func (w *writer) flush() error {
 		return nil
 	}
 
-	r := bytes.NewReader(w.buf.Next(w.driver.ChunkSize))
-
-	partSize := r.Len()
+	partSize := min(w.buf.Len(), w.driver.ChunkSize)
+	r := bytes.NewReader(w.buf.Bytes()[:partSize])
 	partNumber := aws.Int64(int64(len(w.parts)) + 1)
 
 	resp, err := w.driver.S3.UploadPartWithContext(w.ctx, &s3.UploadPartInput{
@@ -1587,7 +1629,14 @@ func (w *writer) flush() error {
 		Body:       r,
 	})
 	if err != nil {
+		if w.r2Mode {
+			w.r2Failed = err
+		}
 		return fmt.Errorf("upload part: %w", err)
+	}
+	w.buf.Next(partSize)
+	if w.r2Mode {
+		w.r2TailSize = 0
 	}
 
 	w.parts = append(w.parts, &s3.Part{
